@@ -893,3 +893,51 @@ func TestCachingHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestSecurityHeaders(t *testing.T) {
+	root := setupGallery(t)
+	g := filepath.Join(root, "gallery")
+	files := map[string]string{
+		"evil.js":   "window.evil = 1",
+		"evil.mjs":  "window.evil = 1",
+		"evil.css":  "body { background: red }",
+		"evil.html": "<script>window.evil = 1</script>",
+		"evil.svg":  `<svg xmlns="http://www.w3.org/2000/svg"><script>window.evil = 1</script></svg>`,
+		"doc.pdf":   "%PDF-1.4",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(g, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	check := func(target, wantCSP, wantType string) {
+		t.Helper()
+		resp, _ := do(t, http.MethodGet, target, nil)
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s: X-Content-Type-Options = %q, want nosniff", target, got)
+		}
+		if got := resp.Header.Get("Content-Security-Policy"); got != wantCSP {
+			t.Errorf("GET %s: Content-Security-Policy = %q, want %q", target, got, wantCSP)
+		}
+		if wantType != "" && !strings.HasPrefix(resp.Header.Get("Content-Type"), wantType) {
+			t.Errorf("GET %s: Content-Type = %q, want %s", target, resp.Header.Get("Content-Type"), wantType)
+		}
+	}
+
+	// The app itself.
+	for _, target := range []string{"/", "/index.js", "/styles.css", "/favicon.svg", "/api/", "/thumbnails/sub/a.png", "/nope.html", "/api/missing"} {
+		check(target, appCSP, "")
+	}
+	check("/favicon.svg", appCSP, "image/svg+xml")
+
+	// Gallery files are sandboxed, scripts and styles are plain text, and
+	// PDFs have no policy so the browser's viewer works.
+	check("/gallery/sub/a.png", "sandbox", "image/png")
+	check("/gallery/evil.html", "sandbox", "text/html")
+	check("/gallery/evil.svg", "sandbox", "image/svg+xml")
+	check("/gallery/evil.js", "sandbox", "text/plain")
+	check("/gallery/evil.mjs", "sandbox", "text/plain")
+	check("/gallery/evil.css", "sandbox", "text/plain")
+	check("/gallery/doc.pdf", "", "application/pdf")
+}

@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"log"
 	"math/rand/v2"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -505,6 +506,8 @@ func galleryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	setGalleryFileSecurityHeaders(w, info.Name())
+
 	// ServeContent handles Range requests (needed for seeking in, and
 	// Safari playback of, videos), conditional requests (using the ETag
 	// set here, and Last-Modified), HEAD and Content-Type.
@@ -576,6 +579,48 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
+// appCSP is the Content-Security-Policy for the app itself: its page,
+// script, stylesheet, API and thumbnails. Everything is same-origin and
+// there are no inline scripts or styles, so script injected through a
+// future XSS bug can't run or load anything from elsewhere.
+const appCSP = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+// withSecurityHeaders sets headers every response gets. With nosniff,
+// browsers only run a response as a script or stylesheet if it is served
+// with that type.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", appCSP)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// setGalleryFileSecurityHeaders adjusts the headers for an original from
+// the gallery. These are whatever someone put in the gallery, served from
+// the app's own origin, so:
+//
+//   - The sandbox policy gives a file opened directly (an HTML page, or an
+//     SVG, which can contain script) a unique origin with scripts, forms
+//     and plugins disabled. Images and videos are unaffected. PDFs are
+//     exempt, as browsers' PDF viewers don't work in a sandbox; they get
+//     no policy at all, since object-src 'none' would block the viewer.
+//   - JavaScript and CSS files are served as plain text, so together with
+//     nosniff a page can never load one as a script or stylesheet.
+func setGalleryFileSecurityHeaders(w http.ResponseWriter, name string) {
+	ext := strings.ToLower(path.Ext(name))
+	if ext == ".pdf" {
+		w.Header().Del("Content-Security-Policy")
+	} else {
+		w.Header().Set("Content-Security-Policy", "sandbox")
+	}
+
+	mediaType, _, _ := mime.ParseMediaType(mime.TypeByExtension(ext))
+	if mediaType == "text/css" || strings.Contains(mediaType, "javascript") || strings.Contains(mediaType, "ecmascript") {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+}
+
 func newHandler() http.Handler {
 	staticFiles, err := fs.Sub(static, "static")
 	if err != nil {
@@ -587,7 +632,7 @@ func newHandler() http.Handler {
 	mux.HandleFunc("GET /thumbnails/", thumbnailHandler)
 	mux.HandleFunc("GET /gallery/", galleryHandler)
 	mux.Handle("GET /", withStaticETags(staticFiles, http.FileServerFS(staticFiles)))
-	return mux
+	return withSecurityHeaders(mux)
 }
 
 // withStaticETags gives the embedded static files ETags from hashes of
