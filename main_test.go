@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -170,7 +172,6 @@ func TestPathTraversalIsBlocked(t *testing.T) {
 		get(t, target)
 		direct(t, target)
 	}
-	waitForThumbnailWrites(t)
 	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -237,29 +238,8 @@ func TestNormalRequestsStillWork(t *testing.T) {
 	if status, _ := get(t, "/nope.html"); status != http.StatusNotFound {
 		t.Errorf("GET /nope.html = %d, want 404", status)
 	}
-	waitForThumbnailWrites(t)
 	if info, err := os.Stat(filepath.Join(THUMBNAILS_PATH, "sub", "a.png")); err != nil || info.Size() == 0 {
 		t.Errorf("thumbnail was not cached inside the thumbnails dir: %v", err)
-	}
-}
-
-// waitForThumbnailWrites waits for the goroutines that write generated
-// thumbnails to disk, so they don't race with the temp dir being removed.
-// They hold no lock we can wait on, so poll until no empty files remain.
-func waitForThumbnailWrites(t *testing.T) {
-	t.Helper()
-	for i := 0; i < 100; i++ {
-		empty := false
-		_ = filepath.Walk(filepath.Dir(GALLERY_PATH), func(p string, info os.FileInfo, err error) error {
-			if err == nil && !info.IsDir() && info.Size() == 0 {
-				empty = true
-			}
-			return nil
-		})
-		if !empty {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -332,7 +312,6 @@ func TestSymlinksCannotEscape(t *testing.T) {
 		t.Errorf("thumbnail served through a symlink out of the thumbnails dir")
 	}
 	get(t, "/thumbnails/sub/a.png")
-	waitForThumbnailWrites(t)
 	if _, err := os.Stat(filepath.Join(root, "outside", "a.png")); err == nil {
 		t.Errorf("thumbnail written through a symlink out of the thumbnails dir")
 	}
@@ -527,5 +506,211 @@ func TestThumbnail(t *testing.T) {
 	right := color.NRGBAModel.Convert(thumb.At(350, 133)).(color.NRGBA)
 	if left != (color.NRGBA{200, 30, 30, 255}) || right != (color.NRGBA{30, 30, 200, 255}) {
 		t.Errorf("thumbnail colours are %v and %v, want the source's red and blue", left, right)
+	}
+}
+
+// thumbColour fetches a thumbnail and returns its status and the colour
+// at its centre.
+func thumbColour(t *testing.T, target string) (int, color.RGBA) {
+	t.Helper()
+	resp, body := do(t, http.MethodGet, target, nil)
+	if ct := resp.Header.Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("GET %s: Content-Type %q, want image/jpeg", target, ct)
+	}
+	img, err := jpeg.Decode(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("GET %s: not a complete JPEG: %v", target, err)
+	}
+	b := img.Bounds()
+	r, g, bl, _ := img.At((b.Min.X+b.Max.X)/2, (b.Min.Y+b.Max.Y)/2).RGBA()
+	return resp.StatusCode, color.RGBA{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), 255}
+}
+
+func writeSolidPNG(t *testing.T, name string, w, h int, c color.Color) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(img, img.Bounds(), &image.Uniform{c}, image.Point{}, draw.Src)
+	f, err := os.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func near(a, b color.RGBA) bool {
+	d := func(x, y uint8) int { return max(int(x), int(y)) - min(int(x), int(y)) }
+	return d(a.R, b.R) < 12 && d(a.G, b.G) < 12 && d(a.B, b.B) < 12
+}
+
+var (
+	red  = color.RGBA{220, 20, 20, 255}
+	blue = color.RGBA{20, 20, 220, 255}
+)
+
+func TestThumbnailCacheFollowsOriginal(t *testing.T) {
+	root := setupGallery(t)
+	orig := filepath.Join(root, "gallery", "photo.png")
+	cached := filepath.Join(THUMBNAILS_PATH, "photo.png")
+	setTime := func(name string, tm time.Time) {
+		t.Helper()
+		if err := os.Chtimes(name, tm, tm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t0 := time.Date(2024, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	writeSolidPNG(t, orig, 800, 600, red)
+	setTime(orig, t0)
+	if _, c := thumbColour(t, "/thumbnails/photo.png"); !near(c, red) {
+		t.Fatalf("first thumbnail is %v, want red", c)
+	}
+	info, err := os.Stat(cached)
+	if err != nil {
+		t.Fatalf("thumbnail was not cached: %v", err)
+	}
+	if !info.ModTime().Equal(t0) {
+		t.Errorf("cached thumbnail has mtime %v, want the original's %v", info.ModTime(), t0)
+	}
+
+	// Served from the cache while the original is unchanged.
+	made := thumbsMade.Load()
+	thumbColour(t, "/thumbnails/photo.png")
+	if thumbsMade.Load() != made {
+		t.Errorf("unchanged original was regenerated instead of served from the cache")
+	}
+
+	// Editing the original (newer mtime) regenerates the thumbnail.
+	writeSolidPNG(t, orig, 800, 600, blue)
+	setTime(orig, t0.Add(time.Hour))
+	if _, c := thumbColour(t, "/thumbnails/photo.png"); !near(c, blue) {
+		t.Errorf("thumbnail after editing the original is %v, want blue", c)
+	}
+
+	// So does replacing it with an older file, such as a restore from
+	// backup or an rsync that keeps modification times.
+	writeSolidPNG(t, orig, 800, 600, red)
+	setTime(orig, t0.Add(-24*time.Hour))
+	if _, c := thumbColour(t, "/thumbnails/photo.png"); !near(c, red) {
+		t.Errorf("thumbnail after replacing the original with an older file is %v, want red", c)
+	}
+
+	// Once the original is deleted, its cached thumbnail isn't served.
+	if err := os.Remove(orig); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := get(t, "/thumbnails/photo.png"); status != http.StatusNotFound {
+		t.Errorf("thumbnail of a deleted original = %d, want 404", status)
+	}
+
+	// Folder thumbnails follow their source image too, whatever its
+	// case or extension.
+	folderThumb := filepath.Join(root, "gallery", "sub", "Thumbnail.PNG")
+	writeSolidPNG(t, folderThumb, 800, 600, red)
+	setTime(folderThumb, t0)
+	if _, c := thumbColour(t, "/thumbnails/sub/thumbnail.jpg"); !near(c, red) {
+		t.Errorf("folder thumbnail is %v, want red", c)
+	}
+	writeSolidPNG(t, folderThumb, 800, 600, blue)
+	setTime(folderThumb, t0.Add(time.Hour))
+	if _, c := thumbColour(t, "/thumbnails/sub/thumbnail.jpg"); !near(c, blue) {
+		t.Errorf("folder thumbnail after editing its source is %v, want blue", c)
+	}
+
+	// An empty file, as older versions of this server could leave
+	// behind, is regenerated rather than served.
+	writeSolidPNG(t, orig, 800, 600, blue)
+	if err := os.WriteFile(cached, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, c := thumbColour(t, "/thumbnails/photo.png"); !near(c, blue) {
+		t.Errorf("thumbnail replacing an empty cache file is %v, want blue", c)
+	}
+}
+
+func TestConcurrentThumbnailRequestsShareOneGeneration(t *testing.T) {
+	root := setupGallery(t)
+	writeSolidPNG(t, filepath.Join(root, "gallery", "big.png"), 2400, 1600, blue)
+
+	made := thumbsMade.Load()
+	const n = 20
+	results := make(chan string, n)
+	start := make(chan struct{})
+	for range n {
+		go func() {
+			<-start
+			req := httptest.NewRequest(http.MethodGet, "/thumbnails/big.png", nil)
+			rec := httptest.NewRecorder()
+			newHandler().ServeHTTP(rec, req)
+			results <- rec.Body.String()
+		}()
+	}
+	close(start)
+	var first string
+	for i := range n {
+		body := <-results
+		if _, err := jpeg.Decode(strings.NewReader(body)); err != nil {
+			t.Fatalf("response %d is not a complete JPEG: %v", i, err)
+		}
+		if i == 0 {
+			first = body
+		} else if body != first {
+			t.Errorf("response %d differs from the first", i)
+		}
+	}
+	// Requests that arrive after the first generation finished are
+	// served from the cache, so this is 1 whatever the timing.
+	if got := thumbsMade.Load() - made; got != 1 {
+		t.Errorf("%d concurrent requests generated the thumbnail %d times, want 1", n, got)
+	}
+
+	cached, err := os.ReadFile(filepath.Join(THUMBNAILS_PATH, "big.png"))
+	if err != nil || string(cached) != first {
+		t.Errorf("cached thumbnail is missing or differs from what was served: %v", err)
+	}
+	entries, _ := os.ReadDir(THUMBNAILS_PATH)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Errorf("temporary file left behind: %s", e.Name())
+		}
+	}
+}
+
+func TestThumbnailPlaceholders(t *testing.T) {
+	root := setupGallery(t)
+	writeSolidPNG(t, filepath.Join(root, "gallery", "huge.png"), 600, 400, blue)
+	if err := os.WriteFile(filepath.Join(root, "gallery", "notes.txt"), []byte("not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pretend the limit is small, rather than making a gigantic image.
+	defer func(old int64) { maxImagePixels = old }(maxImagePixels)
+	maxImagePixels = 600*400 - 1
+
+	made := thumbsMade.Load()
+	for _, target := range []string{"/thumbnails/huge.png", "/thumbnails/notes.txt"} {
+		resp, body := do(t, http.MethodGet, target, nil)
+		img, err := jpeg.Decode(strings.NewReader(body))
+		if resp.StatusCode != http.StatusOK || err != nil || img.Bounds() != image.Rect(0, 0, 400, 266) {
+			t.Errorf("GET %s = %d, %v; want the 400x266 placeholder", target, resp.StatusCode, err)
+			continue
+		}
+		if _, c := thumbColour(t, target); !near(c, color.RGBA{0, 0, 0, 255}) {
+			t.Errorf("GET %s: placeholder is %v, want black", target, c)
+		}
+		if _, err := os.Stat(filepath.Join(THUMBNAILS_PATH, strings.TrimPrefix(target, "/thumbnails/"))); err == nil {
+			t.Errorf("GET %s: placeholder was cached", target)
+		}
+	}
+	if thumbsMade.Load() != made {
+		t.Errorf("an image over the pixel limit was decoded")
+	}
+
+	// At the limit, it is thumbnailed as normal.
+	maxImagePixels = 600 * 400
+	if _, c := thumbColour(t, "/thumbnails/huge.png"); !near(c, blue) {
+		t.Errorf("image at the pixel limit gave %v, want its blue thumbnail", c)
 	}
 }

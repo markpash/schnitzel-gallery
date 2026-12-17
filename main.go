@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
@@ -13,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +22,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "golang.org/x/image/bmp"
@@ -29,6 +33,7 @@ import (
 	_ "golang.org/x/image/vp8l"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed static
@@ -48,6 +53,12 @@ const defaultThumbnailName = "thumbnail.jpg"
 var thumbNameMatch = regexp.MustCompile(`thumbnail\.(jpg|jpeg|png)$`)
 
 var sem *semaphore.Weighted
+
+// maxImagePixels is the largest image, in pixels, that thumbnails are
+// made from. Decoding needs several bytes per pixel, and up to
+// SG_CONCURRENT_THUMBS images are decoded at once. The default allows
+// for the largest camera sensors and most panoramas.
+var maxImagePixels int64 = 200_000_000
 
 var galleryRoot, thumbsRoot *os.Root
 
@@ -197,84 +208,124 @@ func thumbnail(img image.Image, size int) image.Image {
 	return dst
 }
 
-// makeThumb writes a thumbnail of origFile to dest and caches it at
-// thumbPath, which is relative to the thumbnails root.
-func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
+// placeholderJPEG is served, but not cached, for files that can't be
+// turned into a thumbnail: ones that aren't images, can't be decoded or
+// are over the pixel limit.
+var placeholderJPEG = sync.OnceValue(func() []byte {
+	m := image.NewRGBA(image.Rect(0, 0, 400, 266))
+	draw.Draw(m, m.Bounds(), image.Transparent, image.Point{}, draw.Src)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, m, nil); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+})
+
+// thumbGroup makes concurrent requests for the same thumbnail share one
+// generation instead of each decoding the original.
+var thumbGroup singleflight.Group
+
+// thumbsMade counts thumbnails generated from originals.
+var thumbsMade atomic.Int64
+
+// cacheTolerance allows for filesystems that store modification times
+// coarsely, such as FAT with its 2 second resolution.
+const cacheTolerance = 2 * time.Second
+
+// cachedThumb returns the cached thumbnail at thumbPath if there is one
+// for this version of the original: a saved thumbnail takes the
+// original's modification time (see saveThumb), so any change to the
+// original, including replacing it with an older file, invalidates it.
+// Empty files, left by older versions of this server, don't count.
+func cachedThumb(thumbPath string, srcModTime time.Time) []byte {
+	f, err := thumbsRoot.Open(thumbPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 ||
+		info.ModTime().Sub(srcModTime).Abs() > cacheTolerance {
+		return nil
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+// makeThumb returns a JPEG thumbnail of src, or the placeholder if src
+// isn't an image it can thumbnail, and saves real thumbnails to
+// thumbPath. Saving happens before it returns, so once a generation
+// shared through thumbGroup finishes, later requests find the cache.
+func makeThumb(src io.ReadSeeker, thumbPath string, srcModTime time.Time) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	defer cancel()
 
 	// From here onwards, things get a little intensive, so limit the
 	// number of concurrent executions of this code-path.
 	if err := sem.Acquire(ctx, 1); err != nil {
-		return err
+		return nil, err
 	}
 	defer sem.Release(1)
 
-	if err := thumbsRoot.MkdirAll(path.Dir(thumbPath), 0o755); err != nil {
-		return err
-	}
-
-	// If the original file can't be decoded as an image, then generate
-	// an all-black default image and return that.
-	inputImage, _, err := image.Decode(origFile)
+	// Check the dimensions in the header before decoding, which
+	// allocates memory for every pixel: a small file can claim to be
+	// enormous.
+	cfg, _, err := image.DecodeConfig(src)
 	if err != nil {
-		// TODO: This could be done once beforehand.
-		m := image.NewRGBA(image.Rect(0, 0, 400, 266))
-		draw.Draw(m, m.Bounds(), image.Transparent, image.Point{}, draw.Src)
-
-		// Encode directly to the response
-		if err := jpeg.Encode(dest, m, nil); err != nil {
-			return err
-		}
-		return nil
+		return placeholderJPEG(), nil
 	}
-
-	// If the thumbnail file didn't exist at all, then attempt to create
-	// all the parent directories and create the file. We create the
-	// file here, despite not writing to it with this handle, because we
-	// want to return an error within this request context.
-	thumbFile, err := thumbsRoot.Create(thumbPath)
+	if pixels := int64(cfg.Width) * int64(cfg.Height); pixels > maxImagePixels {
+		log.Printf("not making a thumbnail of %s: %dx%d is over the limit of %d pixels (SG_MAX_IMAGE_PIXELS)",
+			thumbPath, cfg.Width, cfg.Height, maxImagePixels)
+		return placeholderJPEG(), nil
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	inputImage, _, err := image.Decode(src)
 	if err != nil {
-		return err
+		return placeholderJPEG(), nil
 	}
-	defer thumbFile.Close()
+	thumbsMade.Add(1)
 
-	// The original file is a valid image, generate and store a
-	// thumbnail.
-	generatedThumb := thumbnail(inputImage, thumbnailSize)
-
-	// Encode the thumbnail to an in-memory buffer
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, generatedThumb, nil); err != nil {
+	if err := jpeg.Encode(&buf, thumbnail(inputImage, thumbnailSize), nil); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+
+	// A thumbnail that can't be cached can still be served.
+	if err := saveThumb(thumbPath, data, srcModTime); err != nil {
+		log.Printf("failed to save thumbnail %s: %s", thumbPath, err)
+	}
+	return data, nil
+}
+
+// saveThumb writes a thumbnail to a temporary file and renames it into
+// place, so readers only ever see a complete thumbnail. It is given the
+// original's modification time, which cachedThumb checks.
+func saveThumb(thumbPath string, data []byte, srcModTime time.Time) error {
+	dir := path.Dir(thumbPath)
+	if err := thumbsRoot.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-
-	// Asynchronously write the encoded thumbnail to disk. By first
-	// making a copy of the buffer contents, then passing that to the
-	// goroutine.
-	bufCopy := make([]byte, buf.Len())
-	copy(bufCopy, buf.Bytes())
-
-	go func(buf []byte) {
-		// The handle for the file may not last long enough to be
-		// accessed here, so open the file again.
-		f, err := thumbsRoot.OpenFile(thumbPath, os.O_WRONLY, 0)
-		if err != nil {
-			log.Printf("failed to write thumbnail to disk: %s", err.Error())
-			return
-		}
-		defer f.Close()
-
-		if _, err := f.Write(buf); err != nil {
-			log.Printf("failed to write thumbnail to disk: %s", err.Error())
-		}
-	}(bufCopy)
-
-	// Write out the in-memory thumbnail to the response.
-	if _, err := buf.WriteTo(dest); err != nil {
+	tmp := path.Join(dir, fmt.Sprintf(".%s.%016x.tmp", path.Base(thumbPath), rand.Uint64()))
+	if err := thumbsRoot.WriteFile(tmp, data, 0o644); err != nil {
+		thumbsRoot.Remove(tmp)
 		return err
 	}
-
+	if err := thumbsRoot.Chtimes(tmp, time.Now(), srcModTime); err != nil {
+		thumbsRoot.Remove(tmp)
+		return err
+	}
+	if err := thumbsRoot.Rename(tmp, thumbPath); err != nil {
+		thumbsRoot.Remove(tmp)
+		return err
+	}
 	return nil
 }
 
@@ -306,6 +357,20 @@ func findThumbSource(dir string) (*os.File, error) {
 	return nil, errors.New("source image for thumbnail not found")
 }
 
+// openThumbSource opens the original a thumbnail is made from.
+func openThumbSource(urlPath string) (*os.File, error) {
+	f, err := galleryRoot.Open(urlPath)
+	if err == nil {
+		return f, nil
+	}
+	// A folder's thumbnail is requested as thumbnail.jpg, but the
+	// image in the folder may have a different case or extension.
+	if path.Base(urlPath) == defaultThumbnailName {
+		return findThumbSource(path.Dir(urlPath))
+	}
+	return nil, err
+}
+
 func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	urlPath := requestPath(r, "/thumbnails/")
 
@@ -314,50 +379,16 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	thumbPresent := true
-	// Check to see if the thumbnail exists on disk
-	thumbFile, err := thumbsRoot.Open(urlPath)
+	// Find the original first: a cached thumbnail is only served while
+	// its original exists and hasn't changed.
+	src, err := openThumbSource(urlPath)
+	var srcInfo os.FileInfo
+	if err == nil {
+		defer src.Close()
+		srcInfo, err = src.Stat()
+	}
 	if err != nil {
-		// The thumbnail doesn't exist
-		thumbPresent = false
-	} else {
-		defer thumbFile.Close()
-
-		// The thumbnail file exits, but the file may be empty.
-		stat, err := thumbFile.Stat()
-		if err != nil || stat.Size() < 1 {
-			thumbPresent = false
-		}
-	}
-
-	// If the thumbnail exists, send it.
-	if thumbPresent {
-		if _, err := io.Copy(w, thumbFile); err != nil {
-			log.Printf("failed to send thumbnail: %s", err)
-		}
-		return
-	}
-
-	// The thumbnail isn't present, generate it if necessary.
-
-	// Don't continue if the original file isn't present.
-	origFile, err := galleryRoot.Open(urlPath)
-	if err != nil {
-		// There's an edge-case where the request is for a thumbnail
-		// called thumbnail.jpg, but the original image for it would
-		// have uppercases, or a different extension/format. Handle this
-		// special case.
-		if path.Base(urlPath) == defaultThumbnailName {
-			// Iterate over the gallery directory and try to find a
-			// match.
-			origFile, _ = findThumbSource(path.Dir(urlPath))
-		}
-	}
-	defer origFile.Close()
-
-	// The original file doesn't exist, return 404 and a notfound
-	// image.
-	if origFile == nil {
+		w.Header().Set("Content-Type", "image/jpeg")
 		w.WriteHeader(http.StatusNotFound)
 		if _, err := w.Write(notfound); err != nil {
 			log.Printf("failed to send notfound image: %s", err)
@@ -365,8 +396,27 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := makeThumb(w, origFile, urlPath); err != nil {
-		sendStatus(w, http.StatusInternalServerError)
+	data := cachedThumb(urlPath, srcInfo.ModTime())
+	if data == nil {
+		v, err, _ := thumbGroup.Do(urlPath, func() (any, error) {
+			// Check again: a generation that finished since the check
+			// above has saved the thumbnail.
+			if data := cachedThumb(urlPath, srcInfo.ModTime()); data != nil {
+				return data, nil
+			}
+			return makeThumb(src, urlPath, srcInfo.ModTime())
+		})
+		if err != nil {
+			log.Printf("failed to make thumbnail %s: %s", urlPath, err)
+			sendStatus(w, http.StatusInternalServerError)
+			return
+		}
+		data = v.([]byte)
+	}
+
+	w.Header().Set("Content-Type", "image/jpeg")
+	if _, err := w.Write(data); err != nil {
+		log.Printf("failed to send thumbnail: %s", err)
 	}
 }
 
@@ -429,6 +479,16 @@ func main() {
 	}
 
 	sem = semaphore.NewWeighted(int64(c))
+
+	if v, ok := os.LookupEnv("SG_MAX_IMAGE_PIXELS"); ok {
+		maxImagePixels, err = strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if maxImagePixels < 1 {
+			log.Fatal("SG_MAX_IMAGE_PIXELS must be greater than 0")
+		}
+	}
 
 	includeRegex, ok := os.LookupEnv("SG_INCLUDE_FILES_REGEX")
 	if ok {
