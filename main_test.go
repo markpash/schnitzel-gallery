@@ -45,6 +45,13 @@ func setupGallery(t *testing.T) string {
 	THUMBNAILS_PATH = filepath.Join(root, "cache", "thumbnails")
 	INCLUDE_FILES_REGEX = nil
 	sem = semaphore.NewWeighted(4)
+	if err := openRoots(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		galleryRoot.Close()
+		thumbsRoot.Close()
+	})
 
 	return root
 }
@@ -67,22 +74,52 @@ func writePNG(t *testing.T, name string) {
 
 func get(t *testing.T, target string) (int, string) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
-	// Set the raw path directly so the request line is sent exactly as
-	// written, without Go normalising "..", "%2F" and friends.
-	req.RequestURI = target
-	req.URL.Opaque = target
+	resp, body := do(t, http.MethodGet, target, nil)
+	return resp.StatusCode, body
+}
 
-	resp, err := newApp().Test(req, -1)
-	if err != nil {
-		t.Fatalf("GET %s: %v", target, err)
+// do sends a request through the full router. The target is parsed as a
+// server would parse the request line, so "..", "%2F" and friends arrive
+// exactly as written.
+func do(t *testing.T, method, target string, header http.Header) (*http.Response, string) {
+	t.Helper()
+	return serve(t, newHandler(), method, target, header)
+}
+
+// direct sends a GET straight to the handler for the target's prefix,
+// bypassing the router, which redirects paths containing a literal "..",
+// so the handlers' protection is tested on its own for those too.
+func direct(t *testing.T, target string) (int, string) {
+	t.Helper()
+	handlers := map[string]http.HandlerFunc{
+		"/api/":        handleApi,
+		"/gallery/":    galleryHandler,
+		"/thumbnails/": thumbnailHandler,
 	}
-	defer resp.Body.Close()
+	for prefix, h := range handlers {
+		if strings.HasPrefix(target, prefix) {
+			resp, body := serve(t, h, http.MethodGet, target, nil)
+			return resp.StatusCode, body
+		}
+	}
+	t.Fatalf("no handler for %s", target)
+	return 0, ""
+}
+
+func serve(t *testing.T, h http.Handler, method, target string, header http.Header) (*http.Response, string) {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for k, vs := range header {
+		req.Header[k] = vs
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	resp := rec.Result()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return resp.StatusCode, string(body)
+	return resp, string(body)
 }
 
 func TestPathTraversalIsBlocked(t *testing.T) {
@@ -103,12 +140,14 @@ func TestPathTraversalIsBlocked(t *testing.T) {
 	}
 
 	for _, target := range targets {
-		status, body := get(t, target)
-		if strings.Contains(body, secretMarker) {
-			t.Errorf("GET %s leaked secret.txt contents (status %d)", target, status)
-		}
-		if strings.Contains(body, "secret.txt") || strings.Contains(body, "secret.png") {
-			t.Errorf("GET %s listed files outside the gallery (status %d): %s", target, status, body)
+		for via, send := range map[string]func(*testing.T, string) (int, string){"router": get, "handler": direct} {
+			status, body := send(t, target)
+			if strings.Contains(body, secretMarker) {
+				t.Errorf("GET %s via %s leaked secret.txt contents (status %d)", target, via, status)
+			}
+			if status == http.StatusOK && (strings.Contains(body, "secret.txt") || strings.Contains(body, "secret.png")) {
+				t.Errorf("GET %s via %s listed files outside the gallery (status %d): %s", target, via, status, body)
+			}
 		}
 	}
 
@@ -123,6 +162,7 @@ func TestPathTraversalIsBlocked(t *testing.T) {
 		"/thumbnails/..%2Fsecret.png",
 	} {
 		get(t, target)
+		direct(t, target)
 	}
 	waitForThumbnailWrites(t)
 	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
@@ -163,15 +203,33 @@ func TestNormalRequestsStillWork(t *testing.T) {
 		t.Errorf("GET /gallery/sub/a.png = %d, body is not the PNG", status)
 	}
 
-	// A harmless ".." that stays inside the gallery still resolves.
+	// A harmless encoded ".." that stays inside the gallery still
+	// resolves. (The router passes "%2F" through unchanged, so this, like
+	// the traversal attempts, is down to the handler.)
 	status, body = get(t, "/gallery/sub%2F..%2Fsub%2Fa.png")
 	if status != http.StatusOK || !strings.HasPrefix(body, "\x89PNG") {
 		t.Errorf("GET /gallery/sub/../sub/a.png = %d, body is not the PNG", status)
 	}
 
-	status, body = get(t, "/thumbnails/sub/a.png")
-	if status != http.StatusOK || !strings.HasPrefix(body, "\xff\xd8") {
-		t.Errorf("GET /thumbnails/sub/a.png = %d, body is not a JPEG", status)
+	resp, body := do(t, http.MethodGet, "/thumbnails/sub/a.png", nil)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "\xff\xd8") {
+		t.Errorf("GET /thumbnails/sub/a.png = %d, body is not a JPEG", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "image/jpeg" {
+		t.Errorf("thumbnail Content-Type = %q, want image/jpeg", ct)
+	}
+
+	resp, body = do(t, http.MethodGet, "/", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "<title>Schnitzel Gallery</title>") {
+		t.Errorf("GET / = %d, not the index page", resp.StatusCode)
+	}
+	for _, target := range []string{"/index.js", "/styles.css"} {
+		if status, _ := get(t, target); status != http.StatusOK {
+			t.Errorf("GET %s = %d", target, status)
+		}
+	}
+	if status, _ := get(t, "/nope.html"); status != http.StatusNotFound {
+		t.Errorf("GET /nope.html = %d, want 404", status)
 	}
 	waitForThumbnailWrites(t)
 	if info, err := os.Stat(filepath.Join(THUMBNAILS_PATH, "sub", "a.png")); err != nil || info.Size() == 0 {
@@ -196,5 +254,142 @@ func waitForThumbnailWrites(t *testing.T) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func symlink(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.Symlink(target, name); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+}
+
+func TestSymlinksCannotEscape(t *testing.T) {
+	root := setupGallery(t)
+	gallery := filepath.Join(root, "gallery")
+
+	if err := os.MkdirAll(filepath.Join(root, "outside"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePNG(t, filepath.Join(root, "outside", "secret.png"))
+	if err := os.WriteFile(filepath.Join(root, "outside", "secret.txt"), []byte(secretMarker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Links that point out of the gallery.
+	symlink(t, "../outside", filepath.Join(gallery, "link-out"))
+	symlink(t, filepath.Join(root, "secret.txt"), filepath.Join(gallery, "link-abs.txt"))
+	symlink(t, "../../secret.png", filepath.Join(gallery, "sub", "link-up.png"))
+	// Links that stay inside it.
+	symlink(t, "sub", filepath.Join(gallery, "link-in"))
+	symlink(t, "a.png", filepath.Join(gallery, "sub", "a-link.png"))
+	// A link inside the thumbnails dir must not let the server read
+	// thumbnails from, or write them to, somewhere else.
+	symlink(t, filepath.Join(root, "outside"), filepath.Join(THUMBNAILS_PATH, "sub"))
+
+	for _, target := range []string{
+		"/api/link-out",
+		"/gallery/link-out%2Fsecret.txt",
+		"/gallery/link-out%2Fsecret.png",
+		"/gallery/link-abs.txt",
+		"/gallery/sub%2Flink-up.png",
+		"/thumbnails/link-out%2Fsecret.png",
+		"/thumbnails/sub%2Flink-up.png",
+	} {
+		status, body := get(t, target)
+		if status == http.StatusOK || strings.Contains(body, secretMarker) || strings.Contains(body, "secret.png") {
+			t.Errorf("GET %s followed a symlink out of the gallery (status %d)", target, status)
+		}
+	}
+
+	// Escaping links are hidden from listings; links within the gallery
+	// are listed, and a link to a folder is shown as a folder.
+	_, body := get(t, "/api/")
+	if strings.Contains(body, "link-out") || strings.Contains(body, "link-abs") {
+		t.Errorf("listing shows symlinks that point outside the gallery: %s", body)
+	}
+	if !strings.Contains(body, `{"name":"link-in","path":"link-in","thumbnail":"/thumbnails/link-in/thumbnail.jpg","dir":true}`) {
+		t.Errorf("listing does not show link-in as a folder: %s", body)
+	}
+	_, body = get(t, "/api/sub")
+	if strings.Contains(body, "link-up") || !strings.Contains(body, `"name":"a-link.png"`) {
+		t.Errorf("sub listing is wrong: %s", body)
+	}
+
+	for _, target := range []string{"/api/link-in", "/gallery/link-in%2Fa.png", "/gallery/sub/a-link.png"} {
+		if status, _ := get(t, target); status != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200 for a symlink inside the gallery", target, status)
+		}
+	}
+
+	if status, _ := get(t, "/thumbnails/sub/secret.png"); status == http.StatusOK {
+		t.Errorf("thumbnail served through a symlink out of the thumbnails dir")
+	}
+	get(t, "/thumbnails/sub/a.png")
+	waitForThumbnailWrites(t)
+	if _, err := os.Stat(filepath.Join(root, "outside", "a.png")); err == nil {
+		t.Errorf("thumbnail written through a symlink out of the thumbnails dir")
+	}
+}
+
+func TestGalleryFileServing(t *testing.T) {
+	root := setupGallery(t)
+
+	// A file well beyond any single buffer, to exercise streaming.
+	big := make([]byte, 3<<20)
+	for i := range big {
+		big[i] = byte(i * 7)
+	}
+	if err := os.WriteFile(filepath.Join(root, "gallery", "big.mp4"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, body := do(t, http.MethodGet, "/gallery/big.mp4", nil)
+	if resp.StatusCode != http.StatusOK || body != string(big) {
+		t.Errorf("GET big.mp4 = %d, %d bytes; want 200, %d bytes", resp.StatusCode, len(body), len(big))
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "video/mp4" {
+		t.Errorf("Content-Type = %q, want video/mp4", ct)
+	}
+	if ar := resp.Header.Get("Accept-Ranges"); ar != "bytes" {
+		t.Errorf("Accept-Ranges = %q, want bytes", ar)
+	}
+
+	resp, body = do(t, http.MethodGet, "/gallery/big.mp4", http.Header{"Range": {"bytes=1000000-1000009"}})
+	if resp.StatusCode != http.StatusPartialContent || body != string(big[1000000:1000010]) {
+		t.Errorf("Range request = %d, %q", resp.StatusCode, body)
+	}
+	if cr := resp.Header.Get("Content-Range"); cr != "bytes 1000000-1000009/3145728" {
+		t.Errorf("Content-Range = %q", cr)
+	}
+
+	resp, _ = do(t, http.MethodGet, "/gallery/big.mp4", http.Header{"Range": {"bytes=9999999-"}})
+	if resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Errorf("unsatisfiable Range = %d, want 416", resp.StatusCode)
+	}
+
+	resp, body = do(t, http.MethodHead, "/gallery/big.mp4", nil)
+	if resp.StatusCode != http.StatusOK || body != "" || resp.ContentLength != int64(len(big)) {
+		t.Errorf("HEAD = %d, body %d bytes, Content-Length %d", resp.StatusCode, len(body), resp.ContentLength)
+	}
+
+	lastModified := resp.Header.Get("Last-Modified")
+	resp, body = do(t, http.MethodGet, "/gallery/big.mp4", http.Header{"If-Modified-Since": {lastModified}})
+	if resp.StatusCode != http.StatusNotModified || body != "" {
+		t.Errorf("conditional GET = %d, body %d bytes; want 304, empty", resp.StatusCode, len(body))
+	}
+
+	// Names with characters that are special in URLs.
+	name := "what? #1 100%.png"
+	writePNG(t, filepath.Join(root, "gallery", name))
+	resp, body = do(t, http.MethodGet, "/gallery/what%3F+%231+100%25.png", nil)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "\x89PNG") {
+		t.Errorf("GET %q = %d", name, resp.StatusCode)
+	}
+
+	for _, target := range []string{"/gallery/", "/gallery/sub", "/gallery/missing.png"} {
+		if status, _ := get(t, target); status != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", target, status)
+		}
 	}
 }

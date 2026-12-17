@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"image"
 	"image/draw"
@@ -11,6 +12,7 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -21,8 +23,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/filesystem"
 	"github.com/nfnt/resize"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -50,6 +50,8 @@ var thumbNameMatch = regexp.MustCompile(`thumbnail\.(jpg|jpeg|png)$`)
 
 var sem *semaphore.Weighted
 
+var galleryRoot, thumbsRoot *os.Root
+
 type dirItem struct {
 	Name      string `json:"name"`
 	Path      string `json:"path"`
@@ -57,27 +59,65 @@ type dirItem struct {
 	Dir       bool   `json:"dir"`
 }
 
-// requestPath decodes the wildcard path parameter and returns it as a
-// clean relative path. Rooting the path at "/" before cleaning means any
-// ".." elements are resolved against that root and can never climb above
-// it, so the result is always safe to join onto a base directory.
-func requestPath(c *fiber.Ctx) (string, error) {
-	p, err := url.QueryUnescape(c.Params("*"))
+// openRoots opens the gallery and thumbnails directories as os.Roots.
+// Every file access goes through these, so no request can reach a file
+// outside them, whether by ".." or by a symlink that points elsewhere.
+// Symlinks that stay inside their root keep working.
+func openRoots() error {
+	var err error
+	if galleryRoot, err = os.OpenRoot(GALLERY_PATH); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(THUMBNAILS_PATH, 0o755); err != nil {
+		return err
+	}
+	thumbsRoot, err = os.OpenRoot(THUMBNAILS_PATH)
+	return err
+}
+
+// requestPath decodes the part of the request path after prefix and
+// returns it as a clean relative path, or "." for the root. Rooting the
+// path at "/" before cleaning means any ".." elements can never climb
+// above it. The os.Roots enforce this too; cleaning here keeps the paths
+// handed back to the client tidy and the include-regex checks meaningful.
+//
+// The path is decoded with QueryUnescape, so "+" means a space, because
+// that is how the API encodes file URLs (see handleApi).
+func requestPath(r *http.Request, prefix string) (string, error) {
+	p, err := url.QueryUnescape(strings.TrimPrefix(r.URL.EscapedPath(), prefix))
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimPrefix(path.Clean("/"+p), "/"), nil
+	if p = path.Clean("/" + p)[1:]; p == "" {
+		p = "."
+	}
+	return p, nil
 }
 
-func handleApi(c *fiber.Ctx) error {
-	apiPath, err := requestPath(c)
+func readDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
+	f, err := root.Open(dir)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+func sendStatus(w http.ResponseWriter, code int) {
+	http.Error(w, http.StatusText(code), code)
+}
+
+func handleApi(w http.ResponseWriter, r *http.Request) {
+	apiPath, err := requestPath(r, "/api/")
+	if err != nil {
+		sendStatus(w, http.StatusBadRequest)
+		return
 	}
 
-	dirs, err := os.ReadDir(path.Join(GALLERY_PATH, apiPath))
+	dirs, err := readDir(galleryRoot, apiPath)
 	if err != nil {
-		return err
+		sendStatus(w, http.StatusNotFound)
+		return
 	}
 
 	items := []dirItem{}
@@ -86,8 +126,20 @@ func handleApi(c *fiber.Ctx) error {
 			continue
 		}
 
+		isDir := dirEntry.IsDir()
+		if dirEntry.Type()&fs.ModeSymlink != 0 {
+			// Resolve the link within the gallery. Links that point
+			// outside it (or nowhere) can't be opened, so hide them;
+			// links to folders inside it are shown as folders.
+			info, err := galleryRoot.Stat(path.Join(apiPath, dirEntry.Name()))
+			if err != nil {
+				continue
+			}
+			isDir = info.IsDir()
+		}
+
 		if INCLUDE_FILES_REGEX != nil {
-			if !dirEntry.IsDir() && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(dirEntry.Name())) {
+			if !isDir && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(dirEntry.Name())) {
 				continue
 			}
 		}
@@ -96,7 +148,7 @@ func handleApi(c *fiber.Ctx) error {
 			Name:      dirEntry.Name(),
 			Path:      path.Join("/gallery", apiPath, url.QueryEscape(dirEntry.Name())),
 			Thumbnail: path.Join("/thumbnails", apiPath, url.QueryEscape(dirEntry.Name())),
-			Dir:       dirEntry.IsDir(),
+			Dir:       isDir,
 		}
 
 		if item.Dir {
@@ -106,9 +158,14 @@ func handleApi(c *fiber.Ctx) error {
 		items = append(items, item)
 	}
 
-	return c.JSON(items)
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(items); err != nil {
+		log.Printf("failed to write API response: %s", err)
+	}
 }
 
+// makeThumb writes a thumbnail of origFile to dest and caches it at
+// thumbPath, which is relative to the thumbnails root.
 func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	defer cancel()
@@ -120,7 +177,7 @@ func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 	}
 	defer sem.Release(1)
 
-	if err := os.MkdirAll(path.Dir(thumbPath), 0o755); err != nil {
+	if err := thumbsRoot.MkdirAll(path.Dir(thumbPath), 0o755); err != nil {
 		return err
 	}
 
@@ -143,7 +200,7 @@ func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 	// all the parent directories and create the file. We create the
 	// file here, despite not writing to it with this handle, because we
 	// want to return an error within this request context.
-	thumbFile, err := os.Create(thumbPath)
+	thumbFile, err := thumbsRoot.Create(thumbPath)
 	if err != nil {
 		return err
 	}
@@ -168,7 +225,7 @@ func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 	go func(buf []byte) {
 		// The handle for the file may not last long enough to be
 		// accessed here, so open the file again.
-		f, err := os.OpenFile(thumbPath, os.O_WRONLY, os.ModePerm)
+		f, err := thumbsRoot.OpenFile(thumbPath, os.O_WRONLY, 0)
 		if err != nil {
 			log.Printf("failed to write thumbnail to disk: %s", err.Error())
 			return
@@ -188,24 +245,26 @@ func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 	return nil
 }
 
+// findThumbSource opens the folder thumbnail image in dir, a path
+// relative to the gallery root.
 func findThumbSource(dir string) (*os.File, error) {
-	entries, err := os.ReadDir(dir)
+	entries, err := readDir(galleryRoot, dir)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-
 		if !thumbNameMatch.MatchString(strings.ToLower(entry.Name())) {
 			continue
 		}
 
-		f, err := os.Open(path.Join(dir, entry.Name()))
+		f, err := galleryRoot.Open(path.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, err
+			continue
+		}
+		if info, err := f.Stat(); err != nil || info.IsDir() {
+			f.Close()
+			continue
 		}
 
 		return f, nil
@@ -214,22 +273,21 @@ func findThumbSource(dir string) (*os.File, error) {
 	return nil, errors.New("source image for thumbnail not found")
 }
 
-func thumbnailHandler(c *fiber.Ctx) error {
-	urlPath, err := requestPath(c)
+func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
+	urlPath, err := requestPath(r, "/thumbnails/")
 	if err != nil {
-		return c.SendStatus(http.StatusBadRequest)
+		sendStatus(w, http.StatusBadRequest)
+		return
 	}
 
 	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
-		return c.SendStatus(http.StatusNotFound)
+		sendStatus(w, http.StatusNotFound)
+		return
 	}
-
-	galleryPath := path.Join(GALLERY_PATH, urlPath)
-	thumbPath := path.Join(THUMBNAILS_PATH, urlPath)
 
 	thumbPresent := true
 	// Check to see if the thumbnail exists on disk
-	thumbFile, err := os.Open(thumbPath)
+	thumbFile, err := thumbsRoot.Open(urlPath)
 	if err != nil {
 		// The thumbnail doesn't exist
 		thumbPresent = false
@@ -245,25 +303,25 @@ func thumbnailHandler(c *fiber.Ctx) error {
 
 	// If the thumbnail exists, send it.
 	if thumbPresent {
-		if _, err := io.Copy(c, thumbFile); err != nil {
-			return c.SendStatus(http.StatusInternalServerError)
+		if _, err := io.Copy(w, thumbFile); err != nil {
+			log.Printf("failed to send thumbnail: %s", err)
 		}
-		return nil
+		return
 	}
 
 	// The thumbnail isn't present, generate it if necessary.
 
 	// Don't continue if the original file isn't present.
-	origFile, err := os.Open(galleryPath)
+	origFile, err := galleryRoot.Open(urlPath)
 	if err != nil {
 		// There's an edge-case where the request is for a thumbnail
 		// called thumbnail.jpg, but the original image for it would
 		// have uppercases, or a different extension/format. Handle this
 		// special case.
-		if path.Base(thumbPath) == defaultThumbnailName {
+		if path.Base(urlPath) == defaultThumbnailName {
 			// Iterate over the gallery directory and try to find a
 			// match.
-			origFile, _ = findThumbSource(path.Dir(galleryPath))
+			origFile, _ = findThumbSource(path.Dir(urlPath))
 		}
 	}
 	defer origFile.Close()
@@ -271,35 +329,47 @@ func thumbnailHandler(c *fiber.Ctx) error {
 	// The original file doesn't exist, return 404 and a notfound
 	// image.
 	if origFile == nil {
-		if _, err := c.Write(notfound); err != nil {
-			return c.SendStatus(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusNotFound)
+		if _, err := w.Write(notfound); err != nil {
+			log.Printf("failed to send notfound image: %s", err)
 		}
-		return c.SendStatus(http.StatusNotFound)
+		return
 	}
 
-	if err := makeThumb(c, origFile, thumbPath); err != nil {
-		return c.SendStatus(http.StatusInternalServerError)
+	if err := makeThumb(w, origFile, urlPath); err != nil {
+		sendStatus(w, http.StatusInternalServerError)
 	}
-
-	return nil
 }
 
-func galleryHandler(c *fiber.Ctx) error {
-	urlPath, err := requestPath(c)
+func galleryHandler(w http.ResponseWriter, r *http.Request) {
+	urlPath, err := requestPath(r, "/gallery/")
 	if err != nil {
-		return err
+		sendStatus(w, http.StatusBadRequest)
+		return
 	}
 
 	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
-		return c.SendStatus(http.StatusNotFound)
+		sendStatus(w, http.StatusNotFound)
+		return
 	}
 
-	galleryPath := path.Join(GALLERY_PATH, urlPath)
-	if err := c.SendFile(galleryPath, false); err != nil {
-		return c.SendStatus(http.StatusInternalServerError)
+	f, err := galleryRoot.Open(urlPath)
+	if err != nil {
+		sendStatus(w, http.StatusNotFound)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		sendStatus(w, http.StatusNotFound)
+		return
 	}
 
-	return nil
+	// ServeContent handles Range requests (needed for seeking in, and
+	// Safari playback of, videos), conditional requests, HEAD and
+	// Content-Type.
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
 func main() {
@@ -343,18 +413,29 @@ func main() {
 		}
 	}
 
-	log.Fatal(newApp().Listen(LISTEN_ADDR))
+	if err := openRoots(); err != nil {
+		log.Fatal(err)
+	}
+
+	srv := &http.Server{
+		Addr:              LISTEN_ADDR,
+		Handler:           newHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("listening on http://%s", LISTEN_ADDR)
+	log.Fatal(srv.ListenAndServe())
 }
 
-func newApp() *fiber.App {
-	app := fiber.New()
-	app.Get("/api/*", handleApi)
-	app.Get("/thumbnails/*", thumbnailHandler)
-	app.Get("/gallery/*", galleryHandler)
-	app.Use("/", filesystem.New(filesystem.Config{
-		Root:       http.FS(static),
-		PathPrefix: "static",
-		Browse:     false,
-	}))
-	return app
+func newHandler() http.Handler {
+	staticFiles, err := fs.Sub(static, "static")
+	if err != nil {
+		panic(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/", handleApi)
+	mux.HandleFunc("GET /thumbnails/", thumbnailHandler)
+	mux.HandleFunc("GET /gallery/", galleryHandler)
+	mux.Handle("GET /", http.FileServerFS(staticFiles))
+	return mux
 }
