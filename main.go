@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
-	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -23,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nfnt/resize"
 	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/vp8"
 	_ "golang.org/x/image/vp8l"
@@ -172,6 +171,32 @@ func handleApi(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const thumbnailSize = 400
+
+// thumbnail scales img down to fit within size×size, keeping its aspect
+// ratio. Images that already fit are returned unchanged. The sizes match
+// what nfnt/resize's Thumbnail produced, which this replaces.
+func thumbnail(img image.Image, size int) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= size && h <= size {
+		return img
+	}
+
+	if w > size {
+		h = max(h*size/w, 1)
+		w = size
+	}
+	if h > size {
+		w = max(w*size/h, 1)
+		h = size
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	return dst
+}
+
 // makeThumb writes a thumbnail of origFile to dest and caches it at
 // thumbPath, which is relative to the thumbnails root.
 func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
@@ -216,7 +241,7 @@ func makeThumb(dest io.Writer, origFile io.Reader, thumbPath string) error {
 
 	// The original file is a valid image, generate and store a
 	// thumbnail.
-	generatedThumb := resize.Thumbnail(400, 400, inputImage, resize.Lanczos3)
+	generatedThumb := thumbnail(inputImage, thumbnailSize)
 
 	// Encode the thumbnail to an in-memory buffer
 	var buf bytes.Buffer

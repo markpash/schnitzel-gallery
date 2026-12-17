@@ -478,3 +478,54 @@ func TestAwkwardNamesRoundTrip(t *testing.T) {
 		t.Errorf("GET /api/c%%20d = %d, want 404 (there is no \"c d\" folder)", status)
 	}
 }
+
+func TestThumbnail(t *testing.T) {
+	cases := []struct{ w, h, wantW, wantH int }{
+		{1200, 800, 400, 266},  // landscape
+		{800, 1200, 266, 400},  // portrait
+		{3000, 2000, 400, 266}, // large photo
+		{401, 401, 400, 400},   // just over, square
+		{4000, 10, 400, 1},     // extreme panorama: height clamps to 1
+		{10, 4000, 1, 400},     // extreme tall: width clamps to 1
+		{500, 300, 400, 240},
+		{300, 500, 240, 400},
+	}
+	for _, c := range cases {
+		src := image.NewNRGBA(image.Rect(0, 0, c.w, c.h))
+		got := thumbnail(src, thumbnailSize).Bounds()
+		if got.Dx() != c.wantW || got.Dy() != c.wantH {
+			t.Errorf("thumbnail of %dx%d is %dx%d, want %dx%d", c.w, c.h, got.Dx(), got.Dy(), c.wantW, c.wantH)
+		}
+	}
+
+	// Images that already fit, including a non-zero origin, come back
+	// as they are.
+	for _, r := range []image.Rectangle{
+		image.Rect(0, 0, 400, 400),
+		image.Rect(0, 0, 300, 200),
+		image.Rect(50, 50, 450, 350),
+	} {
+		src := image.NewNRGBA(r)
+		if got := thumbnail(src, thumbnailSize); got != image.Image(src) {
+			t.Errorf("thumbnail of %v was rescaled, want it returned unchanged", r)
+		}
+	}
+
+	// Colours survive scaling, including from a non-zero origin.
+	src := image.NewNRGBA(image.Rect(100, 100, 1300, 900))
+	for y := 100; y < 900; y++ {
+		for x := 100; x < 1300; x++ {
+			if x < 700 {
+				src.Set(x, y, color.NRGBA{200, 30, 30, 255})
+			} else {
+				src.Set(x, y, color.NRGBA{30, 30, 200, 255})
+			}
+		}
+	}
+	thumb := thumbnail(src, thumbnailSize)
+	left := color.NRGBAModel.Convert(thumb.At(50, 133)).(color.NRGBA)
+	right := color.NRGBAModel.Convert(thumb.At(350, 133)).(color.NRGBA)
+	if left != (color.NRGBA{200, 30, 30, 255}) || right != (color.NRGBA{30, 30, 200, 255}) {
+		t.Errorf("thumbnail colours are %v and %v, want the source's red and blue", left, right)
+	}
+}
