@@ -57,8 +57,20 @@ type dirItem struct {
 	Dir       bool   `json:"dir"`
 }
 
+// requestPath decodes the wildcard path parameter and returns it as a
+// clean relative path. Rooting the path at "/" before cleaning means any
+// ".." elements are resolved against that root and can never climb above
+// it, so the result is always safe to join onto a base directory.
+func requestPath(c *fiber.Ctx) (string, error) {
+	p, err := url.QueryUnescape(c.Params("*"))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(path.Clean("/"+p), "/"), nil
+}
+
 func handleApi(c *fiber.Ctx) error {
-	apiPath, err := url.QueryUnescape(c.Params("*"))
+	apiPath, err := requestPath(c)
 	if err != nil {
 		return err
 	}
@@ -203,7 +215,7 @@ func findThumbSource(dir string) (*os.File, error) {
 }
 
 func thumbnailHandler(c *fiber.Ctx) error {
-	urlPath, err := url.QueryUnescape(c.Params("*"))
+	urlPath, err := requestPath(c)
 	if err != nil {
 		return c.SendStatus(http.StatusBadRequest)
 	}
@@ -273,7 +285,7 @@ func thumbnailHandler(c *fiber.Ctx) error {
 }
 
 func galleryHandler(c *fiber.Ctx) error {
-	urlPath, err := url.QueryUnescape(c.Params("*"))
+	urlPath, err := requestPath(c)
 	if err != nil {
 		return err
 	}
@@ -331,6 +343,10 @@ func main() {
 		}
 	}
 
+	log.Fatal(newApp().Listen(LISTEN_ADDR))
+}
+
+func newApp() *fiber.App {
 	app := fiber.New()
 	app.Get("/api/*", handleApi)
 	app.Get("/thumbnails/*", thumbnailHandler)
@@ -340,6 +356,5 @@ func main() {
 		PathPrefix: "static",
 		Browse:     false,
 	}))
-
-	log.Fatal(app.Listen(LISTEN_ADDR))
+	return app
 }
