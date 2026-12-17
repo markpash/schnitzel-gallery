@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +110,10 @@ func direct(t *testing.T, target string) (int, string) {
 
 func serve(t *testing.T, h http.Handler, method, target string, header http.Header) (*http.Response, string) {
 	t.Helper()
+	// httptest.NewRequest panics on a malformed URL; fail cleanly instead.
+	if _, err := url.ParseRequestURI(target); err != nil {
+		t.Fatalf("%s %s: not a valid request URI: %v", method, target, err)
+	}
 	req := httptest.NewRequest(method, target, nil)
 	for k, vs := range header {
 		req.Header[k] = vs
@@ -382,7 +388,7 @@ func TestGalleryFileServing(t *testing.T) {
 	// Names with characters that are special in URLs.
 	name := "what? #1 100%.png"
 	writePNG(t, filepath.Join(root, "gallery", name))
-	resp, body = do(t, http.MethodGet, "/gallery/what%3F+%231+100%25.png", nil)
+	resp, body = do(t, http.MethodGet, "/gallery/what%3F%20%231%20100%25.png", nil)
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(body, "\x89PNG") {
 		t.Errorf("GET %q = %d", name, resp.StatusCode)
 	}
@@ -391,5 +397,84 @@ func TestGalleryFileServing(t *testing.T) {
 		if status, _ := get(t, target); status != http.StatusNotFound {
 			t.Errorf("GET %s = %d, want 404", target, status)
 		}
+	}
+}
+
+// Names that need care in URLs: "+" is the one the old encoding broke
+// ("c+d" was read back as "c d"), but each of these used to fail
+// somewhere, mostly as the parent of another file or folder.
+var awkwardNames = []string{
+	"c+d", "two words", "100% real", "what?", "#hash", "a&b=c",
+	"semi;colon", `quote"s`, "back\\slash", "ünïcödé", "dots...",
+}
+
+func TestAwkwardNamesRoundTrip(t *testing.T) {
+	root := setupGallery(t)
+	for _, name := range awkwardNames {
+		dir := filepath.Join(root, "gallery", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writePNG(t, filepath.Join(dir, name+".png"))
+		writePNG(t, filepath.Join(dir, "thumbnail.png"))
+	}
+
+	list := func(apiPath string) []dirItem {
+		t.Helper()
+		resp, body := do(t, http.MethodGet, "/api/"+apiPath, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/%s = %d", apiPath, resp.StatusCode)
+		}
+		var items []dirItem
+		if err := json.Unmarshal([]byte(body), &items); err != nil {
+			t.Fatal(err)
+		}
+		return items
+	}
+	isImage := func(target, prefix string) bool {
+		t.Helper()
+		status, body := get(t, target)
+		return status == http.StatusOK && strings.HasPrefix(body, prefix)
+	}
+
+	// Follow every link the API hands out, exactly as the frontend does:
+	// folders go through the URL hash and back to the API, files and
+	// thumbnails are fetched as given.
+	found := map[string]bool{}
+	for _, d := range list("") {
+		if !d.Dir || d.Name == "sub" { // "sub" is part of the default layout
+			continue
+		}
+		found[d.Name] = true
+		if want := escapePath(d.Name); d.Path != want {
+			t.Errorf("folder %q has path %q, want %q", d.Name, d.Path, want)
+		}
+		if !isImage(d.Thumbnail, "\xff\xd8") {
+			t.Errorf("folder %q: thumbnail %s does not load", d.Name, d.Thumbnail)
+		}
+		files := list(d.Path)
+		if len(files) != 1 || files[0].Name != d.Name+".png" {
+			t.Errorf("folder %q (/api/%s) lists %+v, want just %q", d.Name, d.Path, files, d.Name+".png")
+			continue
+		}
+		if !isImage(files[0].Path, "\x89PNG") {
+			t.Errorf("file %q: %s does not load", files[0].Name, files[0].Path)
+		}
+		if !isImage(files[0].Thumbnail, "\xff\xd8") {
+			t.Errorf("file %q: thumbnail %s does not load", files[0].Name, files[0].Thumbnail)
+		}
+	}
+	for _, name := range awkwardNames {
+		if !found[name] {
+			t.Errorf("folder %q missing from the listing", name)
+		}
+	}
+
+	// "+" is a literal plus, not a space.
+	if items := list("c+d"); len(items) != 1 || items[0].Name != "c+d.png" {
+		t.Errorf("GET /api/c+d = %+v, want the c+d folder", items)
+	}
+	if status, _ := get(t, "/api/c%20d"); status != http.StatusNotFound {
+		t.Errorf("GET /api/c%%20d = %d, want 404 (there is no \"c d\" folder)", status)
 	}
 }

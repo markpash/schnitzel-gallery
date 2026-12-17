@@ -75,23 +75,31 @@ func openRoots() error {
 	return err
 }
 
-// requestPath decodes the part of the request path after prefix and
-// returns it as a clean relative path, or "." for the root. Rooting the
-// path at "/" before cleaning means any ".." elements can never climb
+// requestPath returns the part of the (already decoded) request path
+// after prefix as a clean relative path, or "." for the root. Rooting
+// the path at "/" before cleaning means any ".." elements can never climb
 // above it. The os.Roots enforce this too; cleaning here keeps the paths
 // handed back to the client tidy and the include-regex checks meaningful.
 //
-// The path is decoded with QueryUnescape, so "+" means a space, because
-// that is how the API encodes file URLs (see handleApi).
-func requestPath(r *http.Request, prefix string) (string, error) {
-	p, err := url.QueryUnescape(strings.TrimPrefix(r.URL.EscapedPath(), prefix))
-	if err != nil {
-		return "", err
-	}
-	if p = path.Clean("/" + p)[1:]; p == "" {
+// Paths use standard URL path encoding, so "+" is a literal plus sign;
+// escapePath produces the matching encoding for URLs the API hands out.
+func requestPath(r *http.Request, prefix string) string {
+	p := path.Clean("/" + strings.TrimPrefix(r.URL.Path, prefix))[1:]
+	if p == "" {
 		p = "."
 	}
-	return p, nil
+	return p
+}
+
+// escapePath URL-escapes each segment of a slash-separated path, so
+// names containing characters such as "+", "%", "#", "?" or spaces
+// survive the round trip through links, the URL hash and requestPath.
+func escapePath(p string) string {
+	segments := strings.Split(p, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return strings.Join(segments, "/")
 }
 
 func readDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
@@ -108,11 +116,7 @@ func sendStatus(w http.ResponseWriter, code int) {
 }
 
 func handleApi(w http.ResponseWriter, r *http.Request) {
-	apiPath, err := requestPath(r, "/api/")
-	if err != nil {
-		sendStatus(w, http.StatusBadRequest)
-		return
-	}
+	apiPath := requestPath(r, "/api/")
 
 	dirs, err := readDir(galleryRoot, apiPath)
 	if err != nil {
@@ -144,16 +148,20 @@ func handleApi(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		// Every path handed out is URL-escaped. For folders, Path is
+		// the relative path the frontend puts in the URL hash and later
+		// sends back to the API.
+		escaped := escapePath(path.Join(apiPath, dirEntry.Name()))
 		item := dirItem{
 			Name:      dirEntry.Name(),
-			Path:      path.Join("/gallery", apiPath, url.QueryEscape(dirEntry.Name())),
-			Thumbnail: path.Join("/thumbnails", apiPath, url.QueryEscape(dirEntry.Name())),
+			Path:      "/gallery/" + escaped,
+			Thumbnail: "/thumbnails/" + escaped,
 			Dir:       isDir,
 		}
 
 		if item.Dir {
-			item.Path = path.Join(apiPath, dirEntry.Name())
-			item.Thumbnail = path.Join(item.Thumbnail, defaultThumbnailName)
+			item.Path = escaped
+			item.Thumbnail += "/" + defaultThumbnailName
 		}
 		items = append(items, item)
 	}
@@ -274,11 +282,7 @@ func findThumbSource(dir string) (*os.File, error) {
 }
 
 func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
-	urlPath, err := requestPath(r, "/thumbnails/")
-	if err != nil {
-		sendStatus(w, http.StatusBadRequest)
-		return
-	}
+	urlPath := requestPath(r, "/thumbnails/")
 
 	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
 		sendStatus(w, http.StatusNotFound)
@@ -342,11 +346,7 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func galleryHandler(w http.ResponseWriter, r *http.Request) {
-	urlPath, err := requestPath(r, "/gallery/")
-	if err != nil {
-		sendStatus(w, http.StatusBadRequest)
-		return
-	}
+	urlPath := requestPath(r, "/gallery/")
 
 	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
 		sendStatus(w, http.StatusNotFound)
