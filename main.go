@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +114,38 @@ func escapePath(p string) string {
 	return strings.Join(segments, "/")
 }
 
+// isHidden reports whether any element of the clean relative path p
+// starts with a dot, like ".git", ".DS_Store" or macOS "._IMG_1234.jpg"
+// files. Hidden files are left out of listings and never served.
+func isHidden(p string) bool {
+	for _, elem := range strings.Split(p, "/") {
+		if strings.HasPrefix(elem, ".") && elem != "." {
+			return true
+		}
+	}
+	return false
+}
+
+// version identifies one version of a file by its modification time and
+// size. It is the ETag of the file and of its thumbnail, and the API adds
+// it to the URLs it hands out as ?v=, so an edited file gets a new URL.
+func version(info fs.FileInfo) string {
+	return strconv.FormatInt(info.ModTime().UnixNano(), 36) + "-" + strconv.FormatInt(info.Size(), 36)
+}
+
+// setCacheHeaders sets the ETag for content identified by ver. If the
+// request names that version (?v=), as URLs from the API do, browsers
+// may keep the response for good: a different version has a different
+// URL. Otherwise they must revalidate, which costs a 304 when unchanged.
+func setCacheHeaders(w http.ResponseWriter, r *http.Request, ver string) {
+	w.Header().Set("ETag", `"`+ver+`"`)
+	if r.URL.Query().Get("v") == ver {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+}
+
 func readDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
 	f, err := root.Open(dir)
 	if err != nil {
@@ -127,6 +161,10 @@ func sendStatus(w http.ResponseWriter, code int) {
 
 func handleApi(w http.ResponseWriter, r *http.Request) {
 	apiPath := requestPath(r, "/api/")
+	if isHidden(apiPath) {
+		sendStatus(w, http.StatusNotFound)
+		return
+	}
 
 	dirs, err := readDir(galleryRoot, apiPath)
 	if err != nil {
@@ -136,16 +174,20 @@ func handleApi(w http.ResponseWriter, r *http.Request) {
 
 	items := []dirItem{}
 	for _, dirEntry := range dirs {
+		if strings.HasPrefix(dirEntry.Name(), ".") {
+			continue
+		}
 		if thumbNameMatch.MatchString(strings.ToLower(dirEntry.Name())) {
 			continue
 		}
 
 		isDir := dirEntry.IsDir()
+		var info fs.FileInfo
 		if dirEntry.Type()&fs.ModeSymlink != 0 {
 			// Resolve the link within the gallery. Links that point
 			// outside it (or nowhere) can't be opened, so hide them;
 			// links to folders inside it are shown as folders.
-			info, err := galleryRoot.Stat(path.Join(apiPath, dirEntry.Name()))
+			info, err = galleryRoot.Stat(path.Join(apiPath, dirEntry.Name()))
 			if err != nil {
 				continue
 			}
@@ -172,10 +214,21 @@ func handleApi(w http.ResponseWriter, r *http.Request) {
 		if item.Dir {
 			item.Path = escaped
 			item.Thumbnail += "/" + defaultThumbnailName
+		} else {
+			if info == nil {
+				info, err = dirEntry.Info()
+			}
+			if err == nil {
+				v := "?v=" + version(info)
+				item.Path += v
+				item.Thumbnail += v
+			}
 		}
 		items = append(items, item)
 	}
 
+	// Listings change whenever files are added or removed.
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(items); err != nil {
 		log.Printf("failed to write API response: %s", err)
@@ -374,7 +427,7 @@ func openThumbSource(urlPath string) (*os.File, error) {
 func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	urlPath := requestPath(r, "/thumbnails/")
 
-	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
+	if isHidden(urlPath) || INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
 		sendStatus(w, http.StatusNotFound)
 		return
 	}
@@ -388,6 +441,7 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 		srcInfo, err = src.Stat()
 	}
 	if err != nil {
+		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.WriteHeader(http.StatusNotFound)
 		if _, err := w.Write(notfound); err != nil {
@@ -415,15 +469,25 @@ func thumbnailHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "image/jpeg")
-	if _, err := w.Write(data); err != nil {
-		log.Printf("failed to send thumbnail: %s", err)
+	if bytes.Equal(data, placeholderJPEG()) {
+		// Not a real thumbnail, and not cached here either: the file
+		// may become thumbnailable, for example if the limit is raised.
+		w.Header().Set("Cache-Control", "no-cache")
+		if _, err := w.Write(data); err != nil {
+			log.Printf("failed to send thumbnail: %s", err)
+		}
+		return
 	}
+	// The thumbnail is derived from the original, so it shares its
+	// version. ServeContent answers If-None-Match and If-Modified-Since.
+	setCacheHeaders(w, r, version(srcInfo))
+	http.ServeContent(w, r, "", srcInfo.ModTime(), bytes.NewReader(data))
 }
 
 func galleryHandler(w http.ResponseWriter, r *http.Request) {
 	urlPath := requestPath(r, "/gallery/")
 
-	if INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
+	if isHidden(urlPath) || INCLUDE_FILES_REGEX != nil && !INCLUDE_FILES_REGEX.MatchString(strings.ToLower(urlPath)) {
 		sendStatus(w, http.StatusNotFound)
 		return
 	}
@@ -442,8 +506,9 @@ func galleryHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// ServeContent handles Range requests (needed for seeking in, and
-	// Safari playback of, videos), conditional requests, HEAD and
-	// Content-Type.
+	// Safari playback of, videos), conditional requests (using the ETag
+	// set here, and Last-Modified), HEAD and Content-Type.
+	setCacheHeaders(w, r, version(info))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 }
 
@@ -521,6 +586,38 @@ func newHandler() http.Handler {
 	mux.HandleFunc("GET /api/", handleApi)
 	mux.HandleFunc("GET /thumbnails/", thumbnailHandler)
 	mux.HandleFunc("GET /gallery/", galleryHandler)
-	mux.Handle("GET /", http.FileServerFS(staticFiles))
+	mux.Handle("GET /", withStaticETags(staticFiles, http.FileServerFS(staticFiles)))
 	return mux
+}
+
+// withStaticETags gives the embedded static files ETags from hashes of
+// their contents. Embedded files have no modification time, so without
+// this browsers have nothing to revalidate them with. The ETags change
+// whenever a new build changes a file.
+func withStaticETags(fsys fs.FS, next http.Handler) http.Handler {
+	etags := map[string]string{}
+	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		data, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		etags["/"+p] = `"` + hex.EncodeToString(sum[:12]) + `"`
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	etags["/"] = etags["/index.html"]
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if etag, ok := etags[r.URL.Path]; ok {
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		next.ServeHTTP(w, r)
+	})
 }

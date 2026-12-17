@@ -714,3 +714,182 @@ func TestThumbnailPlaceholders(t *testing.T) {
 		t.Errorf("image at the pixel limit gave %v, want its blue thumbnail", c)
 	}
 }
+
+func TestHiddenFiles(t *testing.T) {
+	root := setupGallery(t)
+	g := filepath.Join(root, "gallery")
+	for _, d := range []string{".git", "sub/.cache", "visible"} {
+		if err := os.MkdirAll(filepath.Join(g, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{".hidden.png", "._IMG_1234.png", ".git/x.png", "sub/.cache/y.png", "visible/ok.png"} {
+		writePNG(t, filepath.Join(g, f))
+	}
+	if err := os.WriteFile(filepath.Join(g, ".git", "config"), []byte(secretMarker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, target := range []string{"/api/", "/api/sub"} {
+		_, body := get(t, target)
+		if strings.Contains(body, `"name":".`) {
+			t.Errorf("GET %s lists hidden files: %s", target, body)
+		}
+	}
+	_, body := get(t, "/api/")
+	if !strings.Contains(body, `"name":"visible"`) {
+		t.Errorf("GET /api/ is missing the visible folder: %s", body)
+	}
+
+	for _, target := range []string{
+		"/api/.git",
+		"/api/sub/.cache",
+		"/gallery/.hidden.png",
+		"/gallery/._IMG_1234.png",
+		"/gallery/.git/config",
+		"/gallery/.git/x.png",
+		"/gallery/sub/.cache/y.png",
+		"/gallery/%2Ehidden.png",
+		"/thumbnails/.hidden.png",
+		"/thumbnails/.git/x.png",
+		"/thumbnails/sub/.cache/y.png",
+	} {
+		status, body := get(t, target)
+		if status != http.StatusNotFound || strings.Contains(body, secretMarker) {
+			t.Errorf("GET %s = %d, want 404 for a hidden file", target, status)
+		}
+	}
+	if status, _ := get(t, "/gallery/visible/ok.png"); status != http.StatusOK {
+		t.Errorf("GET /gallery/visible/ok.png = %d, want 200", status)
+	}
+
+	// The server's own temporary thumbnail files are hidden too.
+	if err := os.WriteFile(filepath.Join(THUMBNAILS_PATH, ".a.png.0123.tmp"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := get(t, "/thumbnails/.a.png.0123.tmp"); status != http.StatusNotFound {
+		t.Errorf("temporary thumbnail file served with status %d", status)
+	}
+}
+
+func TestCachingHeaders(t *testing.T) {
+	root := setupGallery(t)
+	orig := filepath.Join(root, "gallery", "photo.png")
+	writeSolidPNG(t, orig, 800, 600, red)
+	t0 := time.Date(2024, 5, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(orig, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	item := func() dirItem {
+		t.Helper()
+		resp, body := do(t, http.MethodGet, "/api/", nil)
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+			t.Errorf("API Cache-Control = %q, want no-cache", cc)
+		}
+		var items []dirItem
+		if err := json.Unmarshal([]byte(body), &items); err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range items {
+			if it.Name == "photo.png" {
+				return it
+			}
+		}
+		t.Fatalf("photo.png not listed: %s", body)
+		return dirItem{}
+	}
+
+	before := item()
+	for _, u := range []string{before.Path, before.Thumbnail} {
+		if !strings.Contains(u, "?v=") {
+			t.Fatalf("API URL %q has no version", u)
+		}
+	}
+
+	for _, kind := range []struct{ name, versioned, plain string }{
+		{"original", before.Path, "/gallery/photo.png"},
+		{"thumbnail", before.Thumbnail, "/thumbnails/photo.png"},
+	} {
+		// The URL from the API, with the current version, may be kept for good.
+		resp, _ := do(t, http.MethodGet, kind.versioned, nil)
+		etag := resp.Header.Get("ETag")
+		if resp.StatusCode != http.StatusOK || etag == "" {
+			t.Fatalf("%s: GET %s = %d, ETag %q", kind.name, kind.versioned, resp.StatusCode, etag)
+		}
+		if cc := resp.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
+			t.Errorf("%s: versioned URL Cache-Control = %q, want immutable", kind.name, cc)
+		}
+		if lm := resp.Header.Get("Last-Modified"); lm != t0.Format(http.TimeFormat) {
+			t.Errorf("%s: Last-Modified = %q, want the original's %q", kind.name, lm, t0.Format(http.TimeFormat))
+		}
+
+		// Without a version, or with a stale one, browsers must revalidate.
+		for _, u := range []string{kind.plain, kind.plain + "?v=stale"} {
+			resp, _ := do(t, http.MethodGet, u, nil)
+			if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" {
+				t.Errorf("%s: GET %s Cache-Control = %q, want no-cache", kind.name, u, cc)
+			}
+			if resp.Header.Get("ETag") != etag {
+				t.Errorf("%s: GET %s ETag %q, want %q", kind.name, u, resp.Header.Get("ETag"), etag)
+			}
+		}
+
+		// Revalidation is a 304 with no body.
+		resp, body := do(t, http.MethodGet, kind.plain, http.Header{"If-None-Match": {etag}})
+		if resp.StatusCode != http.StatusNotModified || body != "" {
+			t.Errorf("%s: If-None-Match = %d with %d bytes, want 304", kind.name, resp.StatusCode, len(body))
+		}
+		resp, _ = do(t, http.MethodGet, kind.plain, http.Header{"If-Modified-Since": {t0.Format(http.TimeFormat)}})
+		if resp.StatusCode != http.StatusNotModified {
+			t.Errorf("%s: If-Modified-Since = %d, want 304", kind.name, resp.StatusCode)
+		}
+	}
+
+	// Editing the original changes its version, so the API hands out new
+	// URLs and old ETags no longer match.
+	oldETag := `"` + strings.SplitN(before.Path, "?v=", 2)[1] + `"`
+	writeSolidPNG(t, orig, 800, 600, blue)
+	t1 := t0.Add(time.Hour)
+	if err := os.Chtimes(orig, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	after := item()
+	if after.Path == before.Path || after.Thumbnail == before.Thumbnail {
+		t.Errorf("URLs did not change after editing the original: %s, %s", after.Path, after.Thumbnail)
+	}
+	for _, u := range []string{"/gallery/photo.png", "/thumbnails/photo.png"} {
+		resp, _ := do(t, http.MethodGet, u, http.Header{"If-None-Match": {oldETag}})
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s with the old ETag = %d, want 200", u, resp.StatusCode)
+		}
+	}
+	if _, c := thumbColour(t, after.Thumbnail); !near(c, blue) {
+		t.Errorf("thumbnail at the new URL is %v, want blue", c)
+	}
+
+	// Placeholders and not-found images must not be kept.
+	if err := os.WriteFile(filepath.Join(root, "gallery", "notes.txt"), []byte("text"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{"/thumbnails/notes.txt", "/thumbnails/missing.png"} {
+		resp, _ := do(t, http.MethodGet, u+"?v=x", nil)
+		if cc := resp.Header.Get("Cache-Control"); cc != "no-cache" || resp.Header.Get("ETag") != "" {
+			t.Errorf("GET %s: Cache-Control %q, ETag %q; want no-cache and no ETag", u, cc, resp.Header.Get("ETag"))
+		}
+	}
+
+	// Embedded static files revalidate by a hash of their contents.
+	for _, u := range []string{"/", "/index.js", "/styles.css"} {
+		resp, _ := do(t, http.MethodGet, u, nil)
+		etag := resp.Header.Get("ETag")
+		if resp.StatusCode != http.StatusOK || etag == "" || resp.Header.Get("Cache-Control") != "no-cache" {
+			t.Errorf("GET %s = %d, ETag %q, Cache-Control %q", u, resp.StatusCode, etag, resp.Header.Get("Cache-Control"))
+			continue
+		}
+		resp, _ = do(t, http.MethodGet, u, http.Header{"If-None-Match": {etag}})
+		if resp.StatusCode != http.StatusNotModified {
+			t.Errorf("GET %s with its ETag = %d, want 304", u, resp.StatusCode)
+		}
+	}
+}
