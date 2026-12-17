@@ -4,6 +4,16 @@
   box-sizing: border-box;
 }
 
+/* The gutter stays when the viewer stops the page scrolling, so the
+   cards behind it don't shift. */
+html {
+  scrollbar-gutter: stable;
+}
+
+html:has(.viewer[open]) {
+  overflow: hidden;
+}
+
 body {
   margin: 0;
   background-color: #151920;
@@ -89,6 +99,27 @@ main {
   overflow-wrap: anywhere;
 }
 
+/* Marks folders, videos and other files that aren't photos. */
+.badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  align-items: center;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background-color: rgba(0, 0, 0, 0.75);
+  font-size: 0.8rem;
+  font-weight: bold;
+  line-height: 1;
+}
+
+.badge svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+
 .card:hover .card-title span {
   text-decoration: underline;
 }
@@ -101,6 +132,150 @@ main {
 .status {
   margin: 0 0 20px;
   color: #aaa;
+}
+
+/* Viewer ----------------------------------------------------------*/
+.viewer {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background-color: #0b0d11;
+  color: whitesmoke;
+}
+
+.viewer[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+}
+
+.viewer-caption {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.viewer-count {
+  flex: none;
+  color: #aaa;
+}
+
+.viewer-name {
+  margin: 0;
+  overflow: hidden;
+  font-size: 1rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-action,
+.viewer-step {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background-color: transparent;
+  color: whitesmoke;
+  cursor: pointer;
+}
+
+.viewer-action {
+  flex: none;
+  width: 44px;
+  height: 44px;
+}
+
+.viewer-action svg,
+.viewer-step svg {
+  width: 26px;
+  height: 26px;
+  fill: currentColor;
+}
+
+.viewer-action:hover,
+.viewer-step:hover {
+  background-color: rgba(255, 255, 255, 0.15);
+}
+
+.viewer-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 72px 16px;
+}
+
+.viewer-media {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* The thumbnail stands in at the size the original will take. */
+.viewer-preview {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.viewer-status {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 4px;
+  background-color: rgba(0, 0, 0, 0.75);
+  text-align: center;
+  transform: translate(-50%, -50%);
+}
+
+.viewer-step {
+  position: absolute;
+  top: 50%;
+  width: 52px;
+  height: 52px;
+  background-color: rgba(0, 0, 0, 0.45);
+  transform: translateY(-50%);
+}
+
+.viewer-step svg {
+  width: 32px;
+  height: 32px;
+}
+
+.viewer-prev {
+  left: 10px;
+}
+
+.viewer-next {
+  right: 10px;
+}
+
+.viewer-step[aria-disabled="true"] {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.viewer-step[aria-disabled="true"]:hover {
+  background-color: rgba(0, 0, 0, 0.45);
+}
+
+.viewer :focus-visible {
+  outline: 3px solid #6cf;
+  outline-offset: 2px;
 }
 
 /* Phones: two columns of smaller cards ----------------------------*/
@@ -125,6 +300,35 @@ main {
   .card-title {
     padding: 20px 6px 5px;
     font-size: 0.85rem;
+  }
+
+  .badge {
+    top: 5px;
+    left: 5px;
+    padding: 3px 5px;
+  }
+
+  .badge svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  /* The image gets the full width; the arrows sit over its edges. */
+  .viewer-stage {
+    padding: 0 0 8px;
+  }
+
+  .viewer-step {
+    width: 40px;
+    height: 40px;
+  }
+
+  .viewer-prev {
+    left: 4px;
+  }
+
+  .viewer-next {
+    right: 4px;
   }
 }
 

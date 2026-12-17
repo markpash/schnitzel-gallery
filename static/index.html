@@ -21,6 +21,33 @@
     <p class="status" role="status" hidden></p>
     <ul class="cards"></ul>
   </main>
+
+  <dialog class="viewer" aria-labelledby="viewer-name">
+    <div class="viewer-bar">
+      <div class="viewer-caption" aria-live="polite">
+        <span class="viewer-count"></span>
+        <h2 class="viewer-name" id="viewer-name"></h2>
+      </div>
+      <a class="viewer-action viewer-open" target="_blank" title="Open in a new tab">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3v2h3.6l-9.8 9.8 1.4 1.4L19 6.4V10h2V3zm5 16H5V5h7V3H5a2 2 0 0 0-2 2v14c0 1.1.9 2 2 2h14a2 2 0 0 0 2-2v-7h-2z"/></svg>
+        <span class="visually-hidden">Open in a new tab</span>
+      </a>
+      <button type="button" class="viewer-action viewer-close" title="Close (Esc)" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4l5.6 5.6L5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6z"/></svg>
+        <span class="visually-hidden">Close</span>
+      </button>
+    </div>
+    <div class="viewer-stage"></div>
+    <p class="viewer-status" role="status" hidden></p>
+    <button type="button" class="viewer-step viewer-prev" title="Previous (←)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4-4.6-4.6z"/></svg>
+      <span class="visually-hidden">Previous</span>
+    </button>
+    <button type="button" class="viewer-step viewer-next" title="Next (→)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.6 16.6 10 18l6-6-6-6-1.4 1.4 4.6 4.6z"/></svg>
+      <span class="visually-hidden">Next</span>
+    </button>
+  </dialog>
 </body>
 
 </html>
