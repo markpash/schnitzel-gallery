@@ -1,67 +1,139 @@
-/* Flex styles -------------------------------------------------*/
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: #151920;
+  color: whitesmoke;
+  font-family: Consolas, Monaco, monospace;
+}
+
+/* Header and breadcrumbs ------------------------------------------*/
 header {
+  padding: 10px 16px;
+  background-color: #333;
+  font-size: 1.5rem;
+}
+
+.breadcrumb {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 0.4em;
 }
 
-@media (min-width: 700px) {
- .leading {
-    display: flex;
-    align-items: center;
-  }
+.breadcrumb a {
+  color: white;
+  overflow-wrap: anywhere;
 }
 
+.breadcrumb a[aria-current="page"] {
+  text-decoration: none;
+}
 
-/* Grid styles -------------------------------------------------*/
+.breadcrumb .separator {
+  color: #999;
+}
+
+/* Cards -----------------------------------------------------------*/
+main {
+  padding: 20px 16px 30px;
+}
+
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
-  grid-gap: 30px;
+  gap: 30px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-
-/* Generic styles ----------------------------------------------*/
-body {
-  background-color: #151920;
-  font-family: Consolas,monaco,monospace
-}
-
-header {
-  padding: 10px;
-  font-size: 2em;
-  color: white;
-  background-color: #333;
-}
-
-.logo {
-  height: 50px;
-  margin-right: 20px;
-}
-
-.breadcrumb-item {
-    color: white;
-}
-
-.cards {
-  padding-top: 20px;
-  margin: 0 auto 30px;
-}
-
-article {
+.card {
   position: relative;
+  display: block;
+  overflow: hidden;
+  background-color: #1c2129;
+  color: whitesmoke;
+  text-decoration: none;
 }
 
-.article-img {
-  height: 200px;
+.card img {
+  display: block;
   width: 100%;
+  height: 200px;
   object-fit: cover;
 }
 
-.article-title {
+/* A gradient keeps the name readable on bright photos. */
+.card-title {
   position: absolute;
+  right: 0;
   bottom: 0;
-  width: 92%;
-  padding: 10px;
-  color: whitesmoke;
-  background-color: rgba(0, 0, 0, 0.3);
+  left: 0;
+  padding: 28px 10px 8px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.85) 45%);
+  font-size: 1.1rem;
+  font-weight: bold;
+}
+
+/* Long names are cut to two lines; the full name is the link's title. */
+.card-title span {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.card:hover .card-title span {
+  text-decoration: underline;
+}
+
+.card:focus-visible {
+  outline: 3px solid #6cf;
+  outline-offset: 2px;
+}
+
+.status {
+  margin: 0 0 20px;
+  color: #aaa;
+}
+
+/* Phones: two columns of smaller cards ----------------------------*/
+@media (max-width: 600px) {
+  header {
+    font-size: 1.15rem;
+  }
+
+  main {
+    padding: 12px 10px 20px;
+  }
+
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .card img {
+    height: 140px;
+  }
+
+  .card-title {
+    padding: 20px 6px 5px;
+    font-size: 0.85rem;
+  }
+}
+
+/* Hidden on screen, read by screen readers. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

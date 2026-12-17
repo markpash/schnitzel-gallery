@@ -3,29 +3,23 @@
 
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="">
-  <meta name="author" content="">
-
   <title>Schnitzel Gallery</title>
-
-  <script src="/index.js" defer></script>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/index.js" defer></script>
 </head>
 
 <body>
   <header>
-    <nav class="breadcrumb">
-      <a href="#">
-        <h1 class="breadcrumb-item">Home</h1>
-      </a>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="#" aria-current="page">Home</a>
     </nav>
   </header>
   <main>
-    <section class="leading"></section>
-    <section class="cards">
-    </section>
+    <h1 class="visually-hidden">Home</h1>
+    <p class="status" role="status" hidden></p>
+    <ul class="cards"></ul>
   </main>
 </body>
 

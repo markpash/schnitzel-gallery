@@ -1,6 +1,7 @@
 'use strict';
 
 const apiURL = window.location.origin + '/api/';
+const siteTitle = 'Schnitzel Gallery';
 
 // File and folder names, and the URL hash, are untrusted: anyone who can
 // add a file to the gallery picks its name, and anyone can send a link
@@ -19,39 +20,71 @@ function decode(s) {
   }
 }
 
-function updateBread() {
-  const chunks = currentDir().split('/');
+// The breadcrumbs, page heading and tab title follow the hash, so they
+// are right while a folder loads and if it fails to.
+function showLocation() {
+  const chunks = currentDir().split('/').filter((chunk) => chunk !== '');
   const crumbs = [{ uri: '#', name: 'Home' }];
-  for (let i = 0; i < chunks.length; i++) {
-    crumbs.push({ uri: '#' + chunks.slice(0, i + 1).join('/'), name: decode(chunks[i]) });
-  }
+  chunks.forEach((chunk, i) => {
+    crumbs.push({ uri: '#' + chunks.slice(0, i + 1).join('/'), name: decode(chunk) });
+  });
 
-  document.querySelector('.breadcrumb').replaceChildren(...crumbs.map((crumb) => {
+  const parts = [];
+  crumbs.forEach((crumb, i) => {
+    if (i > 0) {
+      const separator = document.createElement('span');
+      separator.className = 'separator';
+      separator.setAttribute('aria-hidden', 'true');
+      separator.textContent = '/';
+      parts.push(separator);
+    }
     const link = document.createElement('a');
     link.setAttribute('href', crumb.uri);
-    link.style.color = 'whitesmoke';
-    link.textContent = '/' + crumb.name;
-    return link;
-  }));
+    link.textContent = crumb.name;
+    if (i === crumbs.length - 1) {
+      link.setAttribute('aria-current', 'page');
+    }
+    parts.push(link);
+  });
+  document.querySelector('.breadcrumb').replaceChildren(...parts);
+
+  const here = crumbs[crumbs.length - 1].name;
+  document.querySelector('h1').textContent = here;
+  document.title = chunks.length ? here + ' – ' + siteTitle : siteTitle;
 }
 
-function card(href, item) {
+function showStatus(text) {
+  const status = document.querySelector('.status');
+  status.textContent = text;
+  status.hidden = !text;
+}
+
+function card(href, item, newTab) {
   const link = document.createElement('a');
+  link.className = 'card';
   link.setAttribute('href', href);
+  link.setAttribute('title', item.name);
+  if (newTab) {
+    link.setAttribute('target', '_blank');
+  }
 
   const img = document.createElement('img');
-  img.className = 'article-img';
-  img.setAttribute('src', item.thumbnail);
+  // Only fetch thumbnails as they scroll into view; set before src.
+  img.setAttribute('loading', 'lazy');
+  img.setAttribute('decoding', 'async');
   img.setAttribute('alt', '');
+  img.setAttribute('src', item.thumbnail);
 
-  const title = document.createElement('h1');
-  title.className = 'article-title';
-  title.textContent = item.name;
+  const name = document.createElement('span');
+  name.textContent = item.name;
+  const title = document.createElement('span');
+  title.className = 'card-title';
+  title.append(name);
 
-  const article = document.createElement('article');
-  article.append(img, title);
-  link.append(article);
-  return link;
+  link.append(img, title);
+  const li = document.createElement('li');
+  li.append(link);
+  return li;
 }
 
 // Each navigation bumps this, so a slow response for a folder the user
@@ -60,35 +93,50 @@ let currentRequest = 0;
 
 async function getFiles(dir) {
   const request = ++currentRequest;
-  const cards = document.querySelector('.cards');
-  cards.replaceChildren();
+  const isCurrent = () => request === currentRequest;
+
+  showLocation();
+  document.querySelector('.cards').replaceChildren();
+  showStatus('');
+  // Only say "Loading…" if it takes long enough to notice.
+  const loading = setTimeout(() => isCurrent() && showStatus('Loading…'), 300);
 
   let items;
   try {
     const resp = await fetch(apiURL + dir);
     if (!resp.ok) {
+      if (isCurrent()) {
+        showStatus(resp.status === 404
+          ? 'This folder doesn’t exist.'
+          : 'Couldn’t load this folder (error ' + resp.status + ').');
+      }
       return;
     }
     items = await resp.json();
   } catch (err) {
     console.error('failed to load ' + dir, err);
+    if (isCurrent()) {
+      showStatus('Couldn’t load this folder. Check your connection and try again.');
+    }
     return;
+  } finally {
+    clearTimeout(loading);
   }
-  if (request !== currentRequest) {
+  if (!isCurrent()) {
     return;
   }
 
+  if (items.length === 0) {
+    showStatus('This folder is empty.');
+    return;
+  }
+  showStatus('');
   const dirs = items.filter((item) => item.dir);
   const files = items.filter((item) => !item.dir);
-  cards.append(
-    ...dirs.map((item) => card('#' + item.path, item)),
-    ...files.map((item) => {
-      const link = card(item.path, item);
-      link.setAttribute('target', '_blank');
-      return link;
-    }),
+  document.querySelector('.cards').append(
+    ...dirs.map((item) => card('#' + item.path, item, false)),
+    ...files.map((item) => card(item.path, item, true)),
   );
-  updateBread();
 }
 
 getFiles(currentDir());
